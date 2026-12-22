@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.3.1](https://github.com/ermos/minato/compare/v0.3.0...v0.3.1) (2026-12-22)
+
+
+### Bug fixes
+
+* **deps:** bump go toolchain to go1.26.11 for CVE-2026-97040 ([#15](https://github.com/ermos/minato/issues/15)) ([b827fea](https://github.com/ermos/minato/commit/b827fea080b9c674d7538f19b5d5204ad720b44a))
+* **deps:** patch known vulnerabilities ([#17](https://github.com/ermos/minato/issues/17)) ([b9dd8f7](https://github.com/ermos/minato/commit/b9dd8f715db1cb10cba31242f55d8134f8f5e035))
+
 ## [0.3.0](https://github.com/ermos/minato/compare/v0.2.0...v0.3.0) (2026-11-10)
 
 
