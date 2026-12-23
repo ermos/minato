@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.4.0](https://github.com/ermos/minato/compare/v0.3.1...v0.4.0) (2026-12-23)
+
+
+### Features
+
+* **server:** deploy the stacks of several repositories ([#18](https://github.com/ermos/minato/issues/18)) ([96e5c8b](https://github.com/ermos/minato/commit/96e5c8b91541faa328fac59c23940c5bc7cf2033))
+
 ## [0.3.1](https://github.com/ermos/minato/compare/v0.3.0...v0.3.1) (2026-12-22)
 
 
