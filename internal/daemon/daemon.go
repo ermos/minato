@@ -4,11 +4,13 @@ package daemon
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -33,7 +35,7 @@ type Daemon struct {
 	cfg    *config.Config
 	log    *slog.Logger
 	docker *docker.Client
-	repo   *gitsync.Repo
+	repos  []repository // the main one first
 	ids    []age.Identity
 
 	syncMu     sync.Mutex
@@ -50,6 +52,25 @@ type Daemon struct {
 	sessions *auth.Sessions
 	sshAuth  *auth.SSHVerifier
 	limiter  *auth.Limiter
+}
+
+// repository is a git repository deployed by the daemon. The name is empty for
+// the main one.
+type repository struct {
+	*gitsync.Repo
+	name string
+}
+
+func (r repository) label() string { return cmp.Or(r.name, config.DefaultRepoName) }
+
+// gitTimeout keeps an unreachable git server from blocking the other
+// repositories.
+const gitTimeout = 10 * time.Minute
+
+func (r repository) sync(ctx context.Context) (string, error) {
+	ctx, cancel := context.WithTimeout(ctx, gitTimeout)
+	defer cancel()
+	return r.Sync(ctx)
 }
 
 // Version is reported by /v1/info.
@@ -81,6 +102,14 @@ func New(cfg *config.Config, log *slog.Logger) (*Daemon, error) {
 	if err != nil {
 		return nil, err
 	}
+	var repos []repository
+	for _, r := range cfg.Repositories() {
+		repos = append(repos, repository{&gitsync.Repo{URL: r.URL, Branch: r.Branch, Dir: r.Dir, SSHKey: r.SSHKey}, r.Name})
+	}
+	maps.DeleteFunc(state.Repos, func(name string, _ RepoState) bool {
+		_, ok := cfg.Repos[name]
+		return !ok
+	})
 	return &Daemon{
 		users:    users,
 		sessions: sessions,
@@ -89,7 +118,7 @@ func New(cfg *config.Config, log *slog.Logger) (*Daemon, error) {
 		cfg:      cfg,
 		log:      log,
 		docker:   &docker.Client{Bin: cfg.Docker.Bin},
-		repo:     &gitsync.Repo{URL: cfg.Repo.URL, Branch: cfg.Repo.Branch, Dir: cfg.Repo.Dir, SSHKey: cfg.Repo.SSHKey},
+		repos:    repos,
 		ids:      ids,
 		state:    state,
 		bundles:  map[string]*render.Bundle{},
@@ -122,7 +151,9 @@ func (d *Daemon) Run(ctx context.Context) error {
 		}
 		go func() { errc <- start() }()
 	}
-	d.log.Info("minato daemon started", "repo", redactURL(d.cfg.Repo.URL), "branch", d.cfg.Repo.Branch, "poll", d.cfg.Repo.Poll)
+	for _, r := range d.repos {
+		d.log.Info("minato daemon started", "name", r.label(), "repo", redactURL(r.URL), "branch", r.Branch, "poll", d.cfg.Repo.Poll)
+	}
 
 	d.Trigger(false)
 	var tick <-chan time.Time
@@ -161,7 +192,7 @@ func (d *Daemon) Trigger(force bool) {
 	}
 }
 
-// SyncReport summarizes a sync.
+// SyncReport summarizes a sync. Rev is the commit of the main repository.
 type SyncReport struct {
 	Rev      string   `json:"rev"`
 	Deployed []string `json:"deployed,omitempty"`
@@ -170,35 +201,118 @@ type SyncReport struct {
 	Errors   []string `json:"errors,omitempty"`
 }
 
-// Sync pulls the repository and reconciles every stack. With force, every
-// stack is redeployed even without change.
+// Sync pulls every repository and reconciles their stacks. With force, every
+// stack is redeployed even without change. A repository that fails does not
+// stop the others.
 func (d *Daemon) Sync(ctx context.Context, force bool) (*SyncReport, error) {
 	d.syncMu.Lock()
 	defer d.syncMu.Unlock()
 	report := &SyncReport{}
-
-	rev, err := d.repo.Sync(ctx)
-	if err != nil {
-		d.log.Error("git sync failed", "err", err)
-		d.mu.Lock()
-		d.state.LastSync, d.state.LastSyncError = time.Now(), err.Error()
-		d.saveLocked()
-		d.mu.Unlock()
-		return nil, err
+	var errs []error
+	for _, r := range d.repos {
+		if err := d.syncRepo(ctx, r, force, report); err != nil {
+			if len(d.repos) > 1 {
+				err = fmt.Errorf("repository %s: %w", r.label(), err)
+			}
+			errs = append(errs, err)
+		}
 	}
-	report.Rev = rev
-
-	repoSpec, err := config.LoadRepoSpec(d.cfg.Repo.Dir)
-	if err != nil {
-		return nil, err
+	// Stacks of a repository dropped from the configuration.
+	report.Removed = append(report.Removed, d.handleRemoved(ctx, func(s *StackState) bool { return !d.configured(s.Repo) })...)
+	d.saveState()
+	if len(errs) > 0 {
+		return nil, errors.Join(errs...)
 	}
-	stacks, loadErrs, err := stack.Discover(filepath.Join(d.cfg.Repo.Dir, repoSpec.StacksDir))
+	return report, nil
+}
+
+// syncStackRepo syncs the repository of a stack only.
+func (d *Daemon) syncStackRepo(ctx context.Context, stackName string) error {
+	d.syncMu.Lock()
+	defer d.syncMu.Unlock()
+	d.mu.RLock()
+	owner := ""
+	if s := d.state.Stacks[stackName]; s != nil {
+		owner = s.Repo
+	}
+	d.mu.RUnlock()
+	for _, r := range d.repos {
+		if r.name == owner {
+			return d.syncRepo(ctx, r, false, &SyncReport{})
+		}
+	}
+	return fmt.Errorf("stack %s: repository %q is not in the configuration", stackName, owner)
+}
+
+func (d *Daemon) configured(repo string) bool {
+	return slices.ContainsFunc(d.repos, func(r repository) bool { return r.name == repo })
+}
+
+// claim makes repo the owner of a stack. Names and projects are unique on the
+// server: a stack belongs to the repository that deployed it first, until it
+// is removed from it.
+func (d *Daemon) claim(repo, name, project string) error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	for _, s := range d.state.Stacks {
+		if s.Repo == repo || s.Status == StatusOrphaned || !d.configured(s.Repo) {
+			continue
+		}
+		owner := cmp.Or(s.Repo, config.DefaultRepoName)
+		if s.Name == name {
+			return fmt.Errorf("stack %s ignored: repository %s already has a stack with this name, rename the folder", name, owner)
+		}
+		if project != "" && s.Project == project {
+			return fmt.Errorf("stack %s ignored: its project name %s is used by stack %s of repository %s", name, project, s.Name, owner)
+		}
+	}
+	s, ok := d.state.Stacks[name]
+	if !ok {
+		s = &StackState{Name: name}
+		d.state.Stacks[name] = s
+	}
+	s.Repo = repo
+	return nil
+}
+
+func (d *Daemon) syncRepo(ctx context.Context, r repository, force bool, report *SyncReport) error {
+	rev, err := r.sync(ctx)
 	if err != nil {
-		return nil, err
+		d.log.Error("git sync failed", "repo", r.label(), "err", err)
+		d.repoSynced(r.name, "", err)
+		return err
+	}
+	if r.name == "" {
+		report.Rev = rev
 	}
 
+	repoSpec, err := config.LoadRepoSpec(r.Dir)
+	if err != nil {
+		d.repoSynced(r.name, "", err)
+		return err
+	}
+	stacks, loadErrs, err := stack.Discover(filepath.Join(r.Dir, repoSpec.StacksDir))
+	if err != nil {
+		d.repoSynced(r.name, "", err)
+		return err
+	}
+
+	var conflicts []error
+	conflict := func(name, project string) bool {
+		err := d.claim(r.name, name, project)
+		if err != nil {
+			d.log.Error("stack conflict", "repo", r.label(), "err", err)
+			conflicts = append(conflicts, err)
+			report.Errors = append(report.Errors, err.Error())
+		}
+		return err != nil
+	}
+	sharedSecrets := repoSpec.SharedSecretsPath(r.Dir)
 	present := map[string]bool{}
 	for name, e := range loadErrs {
+		if conflict(name, "") {
+			continue
+		}
 		present[name] = true
 		report.Errors = append(report.Errors, e.Error())
 		d.setStatus(name, StatusError, e.Error())
@@ -206,12 +320,15 @@ func (d *Daemon) Sync(ctx context.Context, force bool) (*SyncReport, error) {
 	}
 
 	for _, st := range stacks {
+		if conflict(st.Name, st.Project()) {
+			continue
+		}
 		present[st.Name] = true
 		b, err := render.Build(st, render.Options{
 			OutDir:        filepath.Join(d.cfg.StacksDir(), st.Name),
 			Identities:    d.ids,
 			HostEnv:       hostEnv(),
-			SharedSecrets: repoSpec.SharedSecretsPath(d.cfg.Repo.Dir),
+			SharedSecrets: sharedSecrets,
 		})
 		if err != nil {
 			report.Failed = append(report.Failed, st.Name)
@@ -239,6 +356,9 @@ func (d *Daemon) Sync(ctx context.Context, force bool) (*SyncReport, error) {
 
 		needed := force || prev.Hash != b.Hash || prev.Status == StatusError
 		if !needed {
+			if prev.Status == StatusOrphaned { // back in git, or moved here from another repository
+				d.update(st.Name, func(s *StackState) { s.Status = StatusDeployed })
+			}
 			continue
 		}
 		if !force && !st.AutoDeploy() {
@@ -252,21 +372,30 @@ func (d *Daemon) Sync(ctx context.Context, force bool) (*SyncReport, error) {
 		}
 	}
 
-	report.Removed = d.handleRemoved(ctx, present)
-
-	d.mu.Lock()
-	d.state.Rev, d.state.LastSync, d.state.LastSyncError = rev, time.Now(), ""
-	d.saveLocked()
-	d.mu.Unlock()
-	d.log.Info("sync done", "rev", short(rev), "deployed", report.Deployed, "failed", report.Failed)
-	return report, nil
+	report.Removed = append(report.Removed, d.handleRemoved(ctx, func(s *StackState) bool { return s.Repo == r.name && !present[s.Name] })...)
+	d.repoSynced(r.name, rev, errors.Join(conflicts...))
+	d.log.Info("sync done", "repo", r.label(), "rev", short(rev), "deployed", report.Deployed, "failed", report.Failed)
+	return nil
 }
 
-func (d *Daemon) handleRemoved(ctx context.Context, present map[string]bool) []string {
+// repoSynced records the result of a sync. An empty rev keeps the last one.
+func (d *Daemon) repoSynced(name, rev string, err error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	st := RepoState{Rev: cmp.Or(rev, d.state.repo(name).Rev), LastSync: time.Now()}
+	if err != nil {
+		st.LastSyncError = err.Error()
+	}
+	d.state.setRepo(name, st)
+	d.saveLocked()
+}
+
+// handleRemoved prunes the stacks isGone matches, or marks them orphaned.
+func (d *Daemon) handleRemoved(ctx context.Context, isGone func(*StackState) bool) []string {
 	d.mu.RLock()
 	var gone []StackState
-	for name, s := range d.state.Stacks {
-		if !present[name] && s.Status != StatusOrphaned {
+	for _, s := range d.state.Stacks {
+		if isGone(s) && s.Status != StatusOrphaned {
 			gone = append(gone, *s)
 		}
 	}
@@ -340,7 +469,10 @@ func (d *Daemon) deploy(ctx context.Context, b *render.Bundle, rev string) error
 func (d *Daemon) Action(ctx context.Context, name string, action docker.Action, services []string) (string, error) {
 	d.mu.RLock()
 	b := d.bundles[name]
-	rev := d.state.Rev
+	rev := ""
+	if s := d.state.Stacks[name]; s != nil {
+		rev = d.state.repo(s.Repo).Rev
+	}
 	d.mu.RUnlock()
 	if b == nil {
 		return "", fmt.Errorf("unknown or invalid stack %q", name)
@@ -400,7 +532,7 @@ func (d *Daemon) Status() State {
 	d.mu.RLock()
 	defer d.mu.RUnlock()
 	s := *d.state
-	s.Stacks = nil
+	s.Stacks, s.Repos = nil, maps.Clone(s.Repos)
 	return s
 }
 

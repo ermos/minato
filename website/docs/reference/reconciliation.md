@@ -4,8 +4,8 @@ title: How reconciliation works
 
 # How reconciliation works
 
-1. Every `repo.poll` interval, or on a webhook, the branch is fetched and hard
-   reset.
+1. Every `repo.poll` interval, or on a webhook, the branch of each repository is
+   fetched and hard reset.
 2. Each stack is rendered in memory and hashed: compose file, environment,
    files and secrets.
 3. If the hash differs from the deployed one, or the last deploy failed, the

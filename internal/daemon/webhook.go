@@ -101,7 +101,7 @@ func (d *Daemon) handleStackHook(w http.ResponseWriter, r *http.Request) {
 	action := docker.Action(hook.Action)
 	run := func(ctx context.Context) (string, error) {
 		// Pick up the latest commit first so hooks always act on git HEAD.
-		if _, err := d.Sync(ctx, false); err != nil {
+		if err := d.syncStackRepo(ctx, name); err != nil {
 			return "", err
 		}
 		return d.Action(ctx, name, action, services)
@@ -127,7 +127,7 @@ func (d *Daemon) handleStackHook(w http.ResponseWriter, r *http.Request) {
 }
 
 // ignoredGitEvent filters forge events that must not trigger a sync: pings
-// and pushes to another branch.
+// and pushes to a branch no repository tracks.
 func (d *Daemon) ignoredGitEvent(r *http.Request, body []byte) (bool, string) {
 	event := r.Header.Get("X-GitHub-Event") + r.Header.Get("X-Gitea-Event") + r.Header.Get("X-Gitlab-Event")
 	if event == "ping" {
@@ -137,7 +137,7 @@ func (d *Daemon) ignoredGitEvent(r *http.Request, body []byte) (bool, string) {
 		Ref string `json:"ref"`
 	}
 	if json.Unmarshal(body, &payload) == nil && strings.HasPrefix(payload.Ref, "refs/") {
-		if payload.Ref != "refs/heads/"+d.cfg.Repo.Branch {
+		if !slices.ContainsFunc(d.repos, func(r repository) bool { return payload.Ref == "refs/heads/"+r.Branch }) {
 			return true, "ref " + payload.Ref + " is not the tracked branch"
 		}
 	}

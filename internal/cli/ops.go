@@ -1,17 +1,21 @@
 package cli
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"text/tabwriter"
 	"time"
 
 	"github.com/spf13/cobra"
 
+	"github.com/ermos/minato/internal/config"
 	"github.com/ermos/minato/internal/daemon"
 	"github.com/ermos/minato/internal/render"
 	"github.com/ermos/minato/internal/secrets"
@@ -32,22 +36,32 @@ func statusCmd(g *globals) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			fmt.Printf("commit     %s\n", short(s.Rev))
-			if !s.LastSync.IsZero() {
-				fmt.Printf("last sync  %s (%s ago)\n", s.LastSync.Format(time.RFC3339), ago(s.LastSync))
+			multi := len(s.Repos) > 0
+			if multi {
+				fmt.Printf("repository %s\n", config.DefaultRepoName)
 			}
-			if s.LastSyncError != "" {
-				fmt.Printf("sync error %s\n", s.LastSyncError)
+			printRepo(s.RepoState)
+			for _, name := range slices.Sorted(maps.Keys(s.Repos)) {
+				fmt.Printf("\nrepository %s\n", name)
+				printRepo(s.Repos[name])
 			}
 			fmt.Println()
 			w := tabwriter.NewWriter(os.Stdout, 0, 2, 3, ' ', 0)
-			fmt.Fprintln(w, "STACK\tMODE\tSTATUS\tCOMMIT\tDEPLOYED\tAUTO")
+			header := "STACK\tMODE\tSTATUS\tCOMMIT\tDEPLOYED\tAUTO"
+			if multi {
+				header += "\tREPOSITORY"
+			}
+			fmt.Fprintln(w, header)
 			for _, st := range s.Stacks {
 				deployed := "-"
 				if !st.DeployedAt.IsZero() {
 					deployed = ago(st.DeployedAt) + " ago"
 				}
-				fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%v\n", st.Name, st.Mode, st.Status, short(st.Rev), deployed, st.AutoDeploy)
+				fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%v", st.Name, st.Mode, st.Status, short(st.Rev), deployed, st.AutoDeploy)
+				if multi {
+					fmt.Fprintf(w, "\t%s", cmp.Or(st.Repo, config.DefaultRepoName))
+				}
+				fmt.Fprintln(w)
 			}
 			w.Flush()
 			for _, st := range s.Stacks {
@@ -60,11 +74,21 @@ func statusCmd(g *globals) *cobra.Command {
 	}
 }
 
+func printRepo(r daemon.RepoState) {
+	fmt.Printf("commit     %s\n", short(r.Rev))
+	if !r.LastSync.IsZero() {
+		fmt.Printf("last sync  %s (%s ago)\n", r.LastSync.Format(time.RFC3339), ago(r.LastSync))
+	}
+	if r.LastSyncError != "" {
+		fmt.Printf("sync error %s\n", r.LastSyncError)
+	}
+}
+
 func syncCmd(g *globals) *cobra.Command {
 	var force bool
 	cmd := &cobra.Command{
 		Use:   "sync",
-		Short: "Pull the git repository and reconcile every stack now",
+		Short: "Pull the git repositories and reconcile every stack now",
 		RunE: func(cmd *cobra.Command, args []string) error {
 			c, err := g.client()
 			if err != nil {
@@ -194,11 +218,15 @@ func composeCmd(g *globals) *cobra.Command {
 			if st.Mode == stack.ModeSwarm {
 				return errors.New("compose passthrough is only available for compose stacks")
 			}
-			repoSpec, err := loadRepoSpecFor(cfg.Repo.Dir)
+			repo, err := cfg.Repository(st.Repo)
 			if err != nil {
 				return err
 			}
-			s, err := stack.Load(filepath.Join(cfg.Repo.Dir, repoSpec.StacksDir, args[0]))
+			repoSpec, err := loadRepoSpecFor(repo.Dir)
+			if err != nil {
+				return err
+			}
+			s, err := stack.Load(filepath.Join(repo.Dir, repoSpec.StacksDir, args[0]))
 			if err != nil {
 				return err
 			}
@@ -208,7 +236,7 @@ func composeCmd(g *globals) *cobra.Command {
 				OutDir:        outDir,
 				Identities:    ids,
 				HostEnv:       environ(),
-				SharedSecrets: repoSpec.SharedSecretsPath(cfg.Repo.Dir),
+				SharedSecrets: repoSpec.SharedSecretsPath(repo.Dir),
 			})
 			if err != nil {
 				return err
