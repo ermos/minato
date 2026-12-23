@@ -21,6 +21,7 @@ const sidebars = {
         'guides/secrets',
         'guides/files',
         'guides/webhooks',
+        'guides/several-repositories',
       ],
     },
     {

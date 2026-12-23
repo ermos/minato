@@ -45,7 +45,8 @@ TARGET is either:
       commits, pushes to git and redeploys: no age key needed on your laptop.
   @shared                                    the shared file of the repository
       (secrets.enc.yml at the root), through the API like a stack. Every stack
-      can use its values, unless its own file defines the same key.`,
+      can use its values, unless its own file defines the same key.
+      @shared:NAME is the one of an additional repository of the server.`,
 		Example: `  minato secrets set blog DB_PASSWORD --random 32      # on the server, through the API
   minato secrets set @shared POSTGRES_PASSWORD           # shared by every stack
   minato secrets ls blog

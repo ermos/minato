@@ -71,6 +71,7 @@ On the server, as root.
 | `minato server init` | write the configuration and keys, see [server](../remote/server.md) |
 | `minato server run` | run the daemon |
 | `minato server info` | URL, certificate fingerprint and age key |
+| `minato server repo add NAME URL` | deploy the stacks of [another repository](../guides/several-repositories.md) |
 | `minato user add NAME` | add a user, see [users](../remote/users.md) |
 | `minato user ls` | list users and their keys |
 | `minato user rm NAME` | remove a user and revoke their sessions |

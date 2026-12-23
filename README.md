@@ -74,6 +74,9 @@ minato secrets set hello HOOK_TOKEN --random 32
 minato logs hello -f
 ```
 
+One server can also deploy [several repositories](https://ermos.github.io/minato/docs/guides/several-repositories):
+`sudo minato server repo add shop git@github.com:you/shop-infra.git`.
+
 Requirements on the server: Linux, `docker` with the compose plugin, `git`.
 
 ## Repository layout
@@ -361,7 +364,7 @@ Remote access
   minato login | logout | remote ls|use|rm | whoami
 
 Server administration (on the VPS, as root)
-  minato server init | run | info
+  minato server init | run | info | repo add
   minato user add | ls | rm | passwd | role | key add | key rm
 
 Updates

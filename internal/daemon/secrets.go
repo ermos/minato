@@ -36,36 +36,87 @@ type SecretsInfo struct {
 	Rev        string            `json:"rev,omitempty"`
 }
 
-// SharedTarget designates the shared secret file of the repository instead of
-// a stack.
+// SharedTarget designates the shared secret file of the main repository instead
+// of a stack, and SharedTarget:NAME the one of an additional repository.
 const SharedTarget = "@shared"
+
+func isShared(name string) bool {
+	return name == SharedTarget || strings.HasPrefix(name, SharedTarget+":")
+}
+
+// secretsRepo returns the repository holding the secrets of a target. A stack
+// that was never synced is searched in the checkouts, refreshed when pull is
+// set.
+func (d *Daemon) secretsRepo(ctx context.Context, name string, pull bool) (repository, error) {
+	main := d.repos[0]
+	if isShared(name) {
+		_, repo, _ := strings.Cut(name, ":")
+		for _, r := range d.repos {
+			if r.name == repo || r.label() == repo {
+				return r, nil
+			}
+		}
+		return main, fmt.Errorf("unknown repository %q", repo)
+	}
+	d.mu.RLock()
+	owner, known := "", false
+	if s := d.state.Stacks[name]; s != nil {
+		owner, known = s.Repo, d.configured(s.Repo)
+	}
+	d.mu.RUnlock()
+	for _, r := range d.repos {
+		if known {
+			if r.name == owner {
+				return r, nil
+			}
+			continue
+		}
+		if len(d.repos) == 1 {
+			break
+		}
+		if pull {
+			if _, err := r.sync(ctx); err != nil {
+				d.log.Warn("git sync failed", "repo", r.label(), "err", err)
+				continue
+			}
+		}
+		if _, _, _, err := secretsFile(r, name); err == nil {
+			return r, nil
+		}
+	}
+	return main, nil
+}
 
 // secretsFile resolves the secret file of a stack, or of the repository for
 // SharedTarget. file is the path relative to the repository root.
-func (d *Daemon) secretsFile(name string) (path, file string, spec *config.RepoSpec, err error) {
-	spec, err = config.LoadRepoSpec(d.cfg.Repo.Dir)
+func secretsFile(r repository, name string) (path, file string, spec *config.RepoSpec, err error) {
+	spec, err = config.LoadRepoSpec(r.Dir)
 	if err != nil {
 		return "", "", nil, err
 	}
-	if name == SharedTarget {
-		path = spec.SharedSecretsFile(d.cfg.Repo.Dir)
+	if isShared(name) {
+		path = spec.SharedSecretsFile(r.Dir)
 	} else {
 		if !servicePat.MatchString(name) || strings.HasPrefix(name, ".") {
 			return "", "", nil, fmt.Errorf("invalid stack name %q", name)
 		}
-		st, err := stack.Load(filepath.Join(d.cfg.Repo.Dir, spec.StacksDir, name))
+		st, err := stack.Load(filepath.Join(r.Dir, spec.StacksDir, name))
 		if err != nil {
 			return "", "", nil, fmt.Errorf("stack %s: %w", name, err)
 		}
 		path = filepath.Join(st.Dir, st.Spec.Secrets)
 	}
-	file, _ = filepath.Rel(d.cfg.Repo.Dir, path)
+	file, _ = filepath.Rel(r.Dir, path)
 	return path, file, spec, nil
 }
 
 // ReadSecrets lists the secrets of a stack, with values when asked.
 func (d *Daemon) ReadSecrets(name string, values bool) (*SecretsInfo, error) {
-	path, file, _, err := d.secretsFile(name)
+	r, err := d.secretsRepo(context.Background(), name, false)
+	if err != nil {
+		return nil, err
+	}
+	path, file, _, err := secretsFile(r, name)
 	if err != nil {
 		return nil, err
 	}
@@ -109,10 +160,14 @@ func (d *Daemon) ChangeSecrets(ctx context.Context, user, name string, ch Secret
 	d.syncMu.Lock()
 	defer d.syncMu.Unlock()
 
-	if _, err := d.repo.Sync(ctx); err != nil {
+	r, err := d.secretsRepo(ctx, name, true)
+	if err != nil {
 		return nil, err
 	}
-	path, file, spec, err := d.secretsFile(name)
+	if _, err := r.sync(ctx); err != nil {
+		return nil, err
+	}
+	path, file, spec, err := secretsFile(r, name)
 	if err != nil {
 		return nil, err
 	}
@@ -171,15 +226,15 @@ func (d *Daemon) ChangeSecrets(ctx context.Context, user, name string, ch Secret
 		return nil, err
 	}
 	what := name
-	if name == SharedTarget {
+	if isShared(name) {
 		what = "shared"
 	}
 	msg := fmt.Sprintf("chore(secrets): update %s secrets\n\n%s\n\nDone by %s through minato.", what, strings.Join(summary, "\n"), user)
 	host, _ := os.Hostname()
-	rev, err := d.repo.CommitAndPush(ctx, file, msg, user, user+"@"+host)
+	rev, err := r.CommitAndPush(ctx, file, msg, user, user+"@"+host)
 	if err != nil {
 		// Drop the local commit so the checkout matches the remote again.
-		_, _ = d.repo.Sync(ctx)
+		_, _ = r.sync(ctx)
 		return nil, err
 	}
 	d.log.Info("secrets changed", "user", user, "stack", name, "changes", summary, "rev", short(rev))

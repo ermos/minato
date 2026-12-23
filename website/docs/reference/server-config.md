@@ -15,6 +15,13 @@ repo:
   dir: /var/lib/minato/repo           # local checkout
   poll: 1m                            # 0 disables polling, webhooks only
 
+repos:                                # optional, more repositories on this server
+  shop:
+    url: git@github.com:you/shop.git
+    branch: main                      # default
+    ssh_key: /etc/minato/deploy_key_shop
+    dir: ""                           # default <data_dir>/repos/shop
+
 data_dir: /var/lib/minato             # checkout, deploy folders, state, sessions
 socket: /run/minato/minato.sock       # local API, root only, no authentication
 age_key: /etc/minato/age.key          # server identity to decrypt secrets
@@ -50,6 +57,8 @@ docker:
 
 ## Notes
 
+- `repos` is optional: a configuration without it works as before. See
+  [several repositories](../guides/several-repositories.md).
 - `prune: false` marks stacks removed from git as `orphaned` instead of taking
   them down. A stack that fails to parse is never considered removed.
 - The deploy key needs write access to the repository only if you edit secrets

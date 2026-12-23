@@ -30,7 +30,7 @@ func serverCmd(g *globals) *cobra.Command {
 		Use:   "server",
 		Short: "Set up and run the minato server (on the VPS)",
 	}
-	cmd.AddCommand(serverInitCmd(g), serverRunCmd(g), serverInfoCmd(g))
+	cmd.AddCommand(serverInitCmd(g), serverRunCmd(g), serverInfoCmd(g), serverRepoCmd(g))
 	return cmd
 }
 
@@ -185,17 +185,10 @@ func serverInitCmd(g *globals) *cobra.Command {
 
 			var sshPub string
 			if genSSH {
-				if _, err := os.Stat(sshKey); err != nil {
-					out, err := exec.Command("ssh-keygen", "-t", "ed25519", "-N", "", "-C", "minato@"+hostname(), "-f", sshKey).CombinedOutput()
-					if err != nil {
-						return fmt.Errorf("ssh-keygen: %v: %s", err, out)
-					}
-				}
-				pub, err := os.ReadFile(sshKey + ".pub")
-				if err != nil {
+				var err error
+				if sshPub, err = ensureDeployKey(sshKey); err != nil {
 					return err
 				}
-				sshPub = strings.TrimSpace(string(pub))
 			}
 			if _, err := os.Stat(cfg.AgeKey); err != nil {
 				if _, err := secrets.GenerateKey(cfg.AgeKey); err != nil {
@@ -261,6 +254,18 @@ func serverInitCmd(g *globals) *cobra.Command {
 	return cmd
 }
 
+// ensureDeployKey generates the key when missing and returns its public part.
+func ensureDeployKey(path string) (string, error) {
+	if _, err := os.Stat(path); err != nil {
+		out, err := exec.Command("ssh-keygen", "-t", "ed25519", "-N", "", "-C", "minato@"+hostname(), "-f", path).CombinedOutput()
+		if err != nil {
+			return "", fmt.Errorf("ssh-keygen: %v: %s", err, out)
+		}
+	}
+	pub, err := os.ReadFile(path + ".pub")
+	return strings.TrimSpace(string(pub)), err
+}
+
 func createAdmin(cfg *config.Config, name, key string, noPassword bool) error {
 	users, err := auth.LoadUsers(cfg.Auth.UsersFile)
 	if err != nil {
@@ -323,6 +328,8 @@ repo:
   ssh_key: %s     # private key used for git over ssh (write access enables remote secret edition)
   dir: %s         # local checkout, default <data_dir>/repo (or a local folder without url)
   poll: %s        # polling interval, 0 to rely on webhooks only
+
+# More repositories on this server: minato server repo add NAME URL
 
 data_dir: %s
 age_key: %s       # server identity used to decrypt secrets
